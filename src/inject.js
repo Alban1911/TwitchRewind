@@ -71,9 +71,10 @@
 
   // ─── GQL ────────────────────────────────────────────────────────────────────
 
-  async function gql(body) {
+  // anonymous: leave the viewer's login out, for public data
+  async function gql(body, { anonymous = false } = {}) {
     const headers = { 'Client-ID': TWITCH_CLIENT_ID, 'Content-Type': 'application/json' };
-    const token = getAuthToken();
+    const token = anonymous ? null : getAuthToken();
     if (token) headers['Authorization'] = `OAuth ${token}`;
     const res = await fetchWithTimeout(GQL_URL, { method: 'POST', headers, body: JSON.stringify(body) });
     if (!res.ok) throw new Error(`GQL ${res.status}`);
@@ -1190,6 +1191,7 @@
     ensureUi();
     updateSeek();
     keepControlsUp();
+    syncChat();
   }
 
   // Twitch hides its controls 5 s after they last appeared, and ignores
@@ -1283,6 +1285,8 @@
     // Keep the native play/pause icon in sync no matter what toggles the video
     video.addEventListener('play', updatePlayPauseIcon);
     video.addEventListener('pause', updatePlayPauseIcon);
+    // Reload the chat replay right away, not on the next tick
+    video.addEventListener('seeking', syncChat);
 
     const videoRef = container.querySelector('.video-ref, [data-a-target="video-ref"]');
     if (videoRef) {
@@ -1611,6 +1615,7 @@
 
     unmuteNative();
     restorePlayPauseIcon();
+    stopChat();
 
     // Always resume native playback
     requestAnimationFrame(() => {
@@ -1656,6 +1661,606 @@
       }
       if (curLabel) curLabel.textContent = formatTime(total);
     }
+  }
+
+  // ─── Chat replay (the chat as it was at the rewound moment) ──────────────
+  // While rewinding, a panel covers Twitch's chat messages and replays the
+  // VOD's chat in step with the video: it follows the VOD's own time, so
+  // pauses, speed changes and seeks carry over. Twitch's chat input stays
+  // usable and still sends to the live chat. Twitch serves a VOD's chat in
+  // blocks of ~50 messages: asking for second X returns the block holding X
+  // (or the last block, past the end), and blocks overlap. Paging with
+  // Twitch's cursors fails its integrity check, so the next block is asked
+  // for by time — the newest second fetched + 1 — and repeats are dropped by
+  // id. The chat of a recording in progress reaches to ~10 s behind live.
+
+  const CHAT_MAX_LINES = 150;      // lines kept, like Twitch's own chat
+  const CHAT_CONTEXT = 30;         // messages wanted before the seek point, so the chat opens full
+  const CHAT_PREFETCH = 15;        // s of messages fetched ahead of playback
+  const CHAT_POLL = 3000;          // ms between checks once playback reaches the chat recorded so far
+  const CHAT_POLL_FAR = 30000;     // same, when playback is far behind live (new messages land at live)
+  const CHAT_RETRY = 10000;        // ms before trying again after an error
+  const CHAT_SEEK_DEBOUNCE = 300;  // ms a seek must settle before loading (a drag seeks many times)
+  const CHAT_JUMP = 10;            // s of playback between two syncs that count as a seek
+  const CHAT_DEDUPE_WINDOW = 60;   // s before the newest message fetched where repeats are checked by id
+
+  // Twitch's colors for users who never picked one
+  const DEFAULT_NAME_COLORS = [
+    '#FF0000', '#0000FF', '#008000', '#B22222', '#FF7F50', '#9ACD32', '#FF4500', '#2E8B57',
+    '#DAA520', '#D2691E', '#5F9EA0', '#1E90FF', '#FF69B4', '#8A2BE2', '#00FF7F',
+  ];
+
+  const chat = {
+    gen: 0,              // bumped by every load and stop, so stale fetches bail out
+    vodId: null,
+    root: null, list: null, status: null,
+    host: null,          // Twitch's chat list the panel covers
+    styled: false,       // the panel took the look of the live chat's messages
+    timeFormat: null,    // Intl.DateTimeFormat for the timestamps (see chatTimeFormat)
+    queue: [],           // fetched messages not shown yet, oldest first
+    seen: new Map(),     // message id -> time, to drop the overlap between blocks
+    lastFetched: -1,     // time (s) of the newest message fetched
+    ready: false,        // messages around the current position are loaded
+    failed: false,       // that load failed: retried at retryAt
+    fetching: false,
+    retryAt: 0,
+    loadTimer: 0,
+    lastTime: null,      // playback time at the previous sync, to spot seeks
+    stick: true,         // following the newest messages (not scrolled up)
+    badges: new Map(),   // "setID/version" -> { title, image1x, image2x }
+    badgesFor: null,     // channel the badges are for
+    badgesPromise: null,
+    channelId: null,     // Twitch id of badgesFor, which the emote services go by
+    emotes: new Map(),   // code -> { code, url1, url2, height, zeroWidth }: 7TV, BTTV and FFZ emotes
+    emotesKey: null,     // channel and extensions the emotes are for
+    emotesPromise: null,
+  };
+  const nameColors = new Map();
+
+  // Where the replay is, or null while the VOD is still loading or a seek is
+  // queued (its currentTime isn't the rewound position yet)
+  function replayTime() {
+    const v = state.vodVideo;
+    if (!state.isRewinding || !state.hlsReady || state.pendingSeek != null || !v || v.readyState < 1) return null;
+    return v.currentTime;
+  }
+
+  // Twitch's chat message list, when it's on screen (not collapsed or hidden)
+  function chatHost() {
+    for (const el of document.querySelectorAll('.chat-list--default, .chat-list--other, .chat-list')) {
+      if (el.getClientRects().length) return el;
+    }
+    return null;
+  }
+
+  function buildChat() {
+    const root = document.createElement('div');
+    root.id = 'tr-chat-replay';
+    root.className = 'tr-chat';
+
+    const list = document.createElement('div');
+    list.className = 'tr-chat-list';
+    list.setAttribute('role', 'log');
+
+    const status = document.createElement('div');
+    status.className = 'tr-chat-status';
+    status.textContent = 'Loading chat…';
+
+    root.append(list, status);
+    // Twitch's chat can handle wheel events on its ancestors: scrolling the
+    // replay must not pause the live chat underneath. The panel is built
+    // once per rewind, so this listener can't pile up
+    root.addEventListener('wheel', (e) => e.stopPropagation());
+    // Follow the newest messages until the viewer scrolls up to read, as
+    // Twitch's chat does. Tracked on scroll rather than measured when lines
+    // arrive: emotes that finish loading grow the list without any scrolling
+    list.addEventListener('scroll', () => {
+      chat.stick = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
+    });
+    list.addEventListener('load', () => {
+      if (chat.stick) list.scrollTop = list.scrollHeight;
+    }, true); // images' load events don't bubble
+    Object.assign(chat, { root, list, status });
+  }
+
+  // Mounts the panel on the current chat list: React can replace that list,
+  // and the panel then moves over, its messages intact. False when no chat
+  // is on screen
+  function mountChat() {
+    const host = chatHost();
+    if (!host) return false;
+    if (!chat.root) buildChat();
+    if (chat.root.parentNode !== host) {
+      chat.host?.classList.remove('tr-chat-host');
+      host.appendChild(chat.root);
+      chat.host = host;
+      chat.styled = false;
+      chat.list.scrollTop = chat.list.scrollHeight;
+    }
+    host.classList.add('tr-chat-host'); // again every time: a React re-render resets the classes
+    if (!chat.styled) matchChatStyle();
+    return true;
+  }
+
+  // Twitch's chat isn't always Twitch's: 7TV draws its own messages in the
+  // same list, with its own font size setting and line padding, and Twitch
+  // has its own size settings. So the replay copies the look of a live
+  // message rendered underneath it. Until there is one, the stylesheet's
+  // defaults (Twitch's 14 px chat) apply
+  const LIVE_LINE = '.seventv-chat-message-background, .chat-line__message';
+  const LIVE_TEXT = '.seventv-chat-message-body, [data-a-target="chat-line-message-body"], .text-fragment';
+
+  function matchChatStyle() {
+    const lines = [...chat.host.querySelectorAll(LIVE_LINE)].filter((el) => el.getClientRects().length);
+    const line = lines[lines.length - 1];
+    if (!line) return;
+    const text = getComputedStyle(line.querySelector(LIVE_TEXT) || line);
+    const s = chat.root.style;
+    s.fontSize = text.fontSize;
+    s.lineHeight = text.lineHeight;
+    s.fontFamily = text.fontFamily;
+    s.setProperty('--tr-chat-line-padding', getComputedStyle(line).padding);
+    const stamps = chat.host.querySelectorAll('.seventv-chat-message-timestamp, .chat-line__timestamp');
+    chat.timeFormat = chatTimeFormat(stamps[stamps.length - 1]?.textContent);
+    chat.styled = true;
+  }
+
+  // Timestamps read like the live chat's: the time each message was sent, as
+  // hours and minutes in the viewer's locale (7TV's default), with seconds
+  // and a 12- or 24-hour clock as the live chat's own timestamps show them
+  function chatTimeFormat(sample) {
+    const opts = { hour: '2-digit', minute: '2-digit' };
+    if (sample && /\d:\d\d/.test(sample)) {
+      if (/\d:\d\d:\d\d/.test(sample)) opts.second = '2-digit';
+      opts.hourCycle = /[ap]\.?\s?m\b/i.test(sample) ? 'h12' : 'h23';
+    }
+    return new Intl.DateTimeFormat(navigator.languages?.[0] || navigator.language || undefined, opts);
+  }
+
+  function setChatStatus(text) {
+    if (chat.status.textContent !== text) chat.status.textContent = text;
+  }
+
+  // Back to live: remove the panel and forget the messages (the badges stay,
+  // they're the channel's)
+  function stopChat() {
+    chat.gen++;
+    clearTimeout(chat.loadTimer);
+    chat.root?.remove();
+    chat.host?.classList.remove('tr-chat-host');
+    Object.assign(chat, {
+      vodId: null, root: null, list: null, status: null, host: null, styled: false, queue: [], lastFetched: -1,
+      ready: false, failed: false, fetching: false, retryAt: 0, loadTimer: 0, lastTime: null,
+      stick: true,
+    });
+    chat.seen.clear();
+  }
+
+  // Runs every UI tick and on every seek of the VOD video
+  function syncChat() {
+    if (!state.isRewinding) {
+      if (chat.root) stopChat();
+      return;
+    }
+    if (!mountChat()) {
+      chat.lastTime = null; // nothing fetched while the chat is hidden: reload when it's back
+      return;
+    }
+    const t = replayTime();
+    if (t == null) return;
+
+    if (chat.vodId !== state.vodId || chat.lastTime == null ||
+        t < chat.lastTime - 1 || t > chat.lastTime + CHAT_JUMP) {
+      scheduleChatLoad();
+    }
+    chat.lastTime = t;
+    if (!chat.ready) {
+      if (chat.failed && Date.now() >= chat.retryAt) scheduleChatLoad();
+      return;
+    }
+    renderDueChat(t);
+    fetchMoreChat(t);
+  }
+
+  // A seek (or the first sync): clear the panel, then load once it settles
+  function scheduleChatLoad() {
+    chat.gen++;
+    Object.assign(chat, {
+      vodId: state.vodId, queue: [], lastFetched: -1, ready: false, failed: false,
+      fetching: false, retryAt: 0,
+      styled: false, // look at the live chat again: its settings may have changed
+      stick: true,
+    });
+    chat.seen.clear();
+    chat.list.replaceChildren();
+    setChatStatus('Loading chat…');
+    clearTimeout(chat.loadTimer);
+    chat.loadTimer = setTimeout(loadChat, CHAT_SEEK_DEBOUNCE);
+  }
+
+  async function loadChat() {
+    chat.loadTimer = 0;
+    const gen = chat.gen;
+    const t = replayTime();
+    const vodId = chat.vodId;
+    if (t == null || !vodId) {
+      chat.lastTime = null; // the next sync starts over
+      return;
+    }
+    try {
+      const [block] = await Promise.all([fetchChatBlock(vodId, t), loadBadges(), loadEmotes()]);
+      if (gen !== chat.gen) return;
+      let messages = block.messages;
+      // In a busy chat the block holding t starts just seconds before it:
+      // add the block before, so the chat doesn't open half empty
+      if (block.hasPrevious && messages.length && messages.filter((m) => m.t <= t).length < CHAT_CONTEXT) {
+        const prev = await fetchChatBlock(vodId, messages[0].t - 1);
+        if (gen !== chat.gen) return;
+        messages = prev.messages.concat(messages);
+      }
+      addChatMessages(messages);
+      chat.ready = true;
+      renderDueChat(replayTime() ?? t);
+      if (!chat.list.childElementCount) setChatStatus('No messages yet');
+    } catch (e) {
+      if (gen !== chat.gen) return;
+      log('Chat replay failed:', e);
+      setChatStatus('Chat replay unavailable');
+      chat.failed = true;
+      chat.retryAt = Date.now() + CHAT_RETRY;
+    }
+  }
+
+  // Keeps CHAT_PREFETCH seconds of messages ahead of playback
+  async function fetchMoreChat(t) {
+    if (chat.fetching || Date.now() < chat.retryAt || chat.lastFetched - t > CHAT_PREFETCH) return;
+    const gen = chat.gen;
+    const before = chat.lastFetched;
+    chat.fetching = true;
+    try {
+      const block = await fetchChatBlock(chat.vodId, before + 1);
+      if (gen !== chat.gen) return;
+      addChatMessages(block.messages);
+      // Nothing newer: playback reached the chat recorded so far. New
+      // messages land at the live edge, so far behind it there's no hurry
+      if (chat.lastFetched <= before) {
+        chat.retryAt = Date.now() + (elapsed() - t > 60 ? CHAT_POLL_FAR : CHAT_POLL);
+      }
+    } catch (e) {
+      if (gen !== chat.gen) return;
+      log('Chat replay fetch failed:', e);
+      chat.retryAt = Date.now() + CHAT_RETRY;
+    } finally {
+      if (gen === chat.gen) chat.fetching = false;
+    }
+  }
+
+  async function fetchChatBlock(vodId, offset) {
+    const data = await gql({
+      query: `query($id:ID!,$offset:Int){video(id:$id){comments(contentOffsetSeconds:$offset){edges{node{id contentOffsetSeconds createdAt commenter{login displayName} message{fragments{text emote{emoteID}} userBadges{setID version} userColor}}} pageInfo{hasPreviousPage}}}}`,
+      variables: { id: vodId, offset: Math.max(0, Math.floor(offset)) },
+    });
+    const comments = data?.data?.video?.comments;
+    if (!Array.isArray(comments?.edges)) throw gqlError(data, 'Chat replay');
+    const messages = [];
+    for (const e of comments.edges) {
+      const n = e?.node;
+      if (!n?.id || typeof n.contentOffsetSeconds !== 'number') continue;
+      messages.push({
+        id: n.id,
+        t: n.contentOffsetSeconds,
+        at: Date.parse(n.createdAt), // NaN when missing: the line goes without a timestamp
+        login: n.commenter?.login || '',
+        name: n.commenter?.displayName || '',
+        color: n.message?.userColor || null,
+        badges: n.message?.userBadges || [],
+        fragments: n.message?.fragments || [],
+      });
+    }
+    return { messages, hasPrevious: !!comments.pageInfo?.hasPreviousPage };
+  }
+
+  function addChatMessages(messages) {
+    const floor = chat.lastFetched - CHAT_DEDUPE_WINDOW;
+    let added = false;
+    for (const m of messages) {
+      // Blocks overlap: what's well before the newest message fetched came
+      // in an earlier block
+      if (chat.lastFetched >= 0 && m.t < floor) continue;
+      if (chat.seen.has(m.id)) continue;
+      chat.seen.set(m.id, m.t);
+      chat.queue.push(m);
+      if (m.t > chat.lastFetched) chat.lastFetched = m.t;
+      added = true;
+    }
+    if (!added) return;
+    chat.queue.sort((a, b) => a.t - b.t); // stable: same-second messages keep Twitch's order
+    const cut = chat.lastFetched - CHAT_DEDUPE_WINDOW;
+    for (const [id, t] of chat.seen) if (t < cut) chat.seen.delete(id);
+  }
+
+  // Shows the messages playback has reached
+  function renderDueChat(t) {
+    const q = chat.queue;
+    let n = 0;
+    while (n < q.length && q[n].t <= t) n++;
+    if (!n) return;
+    const due = q.splice(0, n).slice(-CHAT_MAX_LINES);
+    const list = chat.list;
+    const stick = chat.stick;
+    const light = document.documentElement.classList.contains('tw-root--theme-light');
+    const frag = document.createDocumentFragment();
+    for (const m of due) frag.appendChild(chatLine(m, light));
+    list.appendChild(frag);
+    // Scrolled up to read: leave the lines in place (up to a point)
+    const keep = stick ? CHAT_MAX_LINES : CHAT_MAX_LINES * 3;
+    while (list.childElementCount > keep) list.firstElementChild.remove();
+    if (stick) list.scrollTop = list.scrollHeight;
+    setChatStatus('');
+  }
+
+  function chatLine(m, light) {
+    const line = document.createElement('div');
+    line.className = 'tr-chat-line';
+    if (Number.isFinite(m.at)) {
+      const time = document.createElement('span');
+      time.className = 'tr-chat-timestamp';
+      time.textContent = (chat.timeFormat ||= chatTimeFormat()).format(m.at);
+      line.appendChild(time);
+    }
+    for (const b of m.badges) {
+      const badge = b?.setID && chat.badges.get(`${b.setID}/${b.version}`);
+      if (!badge) continue;
+      const img = document.createElement('img');
+      img.className = 'tr-chat-badge';
+      img.src = badge.image1x;
+      if (badge.image2x) img.srcset = `${badge.image1x} 1x, ${badge.image2x} 2x`;
+      img.alt = img.title = badge.title || b.setID;
+      line.appendChild(img);
+    }
+    const name = document.createElement('span');
+    name.className = 'tr-chat-name';
+    name.style.color = nameColor(m.color, m.login, light);
+    // A display name in another script comes with the login, as on Twitch
+    name.textContent = m.name && m.login && m.name.toLowerCase() !== m.login
+      ? `${m.name} (${m.login})`
+      : m.name || m.login || '?';
+    line.append(name, ': ');
+    const theme = light ? 'light' : 'dark';
+    const ctx = { stack: null }; // the last emote, which a zero-width emote stacks on
+    for (const f of m.fragments) {
+      const id = f?.emote?.emoteID;
+      if (id) {
+        const base = `https://static-cdn.jtvnw.net/emoticons/v2/${encodeURIComponent(id)}/default/${theme}/`;
+        addEmote(line, ctx, { code: f.text || '', url1: base + '1.0', url2: base + '2.0', height: 28 });
+      } else if (f?.text) {
+        addText(line, ctx, f.text);
+      }
+    }
+    return line;
+  }
+
+  // Words that are emotes of the viewer's chat extensions become those
+  // emotes; the rest stays text
+  function addText(line, ctx, text) {
+    let words = '';
+    const flush = () => {
+      line.append(words);
+      if (/\S/.test(words)) ctx.stack = null; // a word between: nothing to stack on
+      words = '';
+    };
+    for (const word of text.split(/(\s+)/)) {
+      const emote = word && chat.emotes.get(word);
+      if (!emote) {
+        words += word;
+        continue;
+      }
+      if (words) flush();
+      addEmote(line, ctx, emote);
+    }
+    if (words) flush();
+  }
+
+  // At its own size, as the extensions draw it. A zero-width emote (a hat, a
+  // filter) stacks on the emote before it; any other one starts a stack
+  function addEmote(line, ctx, emote) {
+    const img = document.createElement('img');
+    img.className = 'tr-chat-emote';
+    img.src = emote.url1;
+    if (emote.url2) img.srcset = `${emote.url1} 1x, ${emote.url2} 2x`;
+    if (emote.height) img.style.height = `${emote.height}px`; // no jump when it loads
+    img.alt = img.title = emote.code;
+    if (emote.zeroWidth && ctx.stack) {
+      ctx.stack.appendChild(img);
+      return;
+    }
+    const stack = document.createElement('span');
+    stack.className = 'tr-chat-emote-stack';
+    stack.appendChild(img);
+    line.appendChild(stack);
+    ctx.stack = stack;
+  }
+
+  // A user's color, lightened on the dark theme or darkened on the light one
+  // until it reads well on the chat's background (pure blue on near-black
+  // doesn't). Users without a color get one of Twitch's defaults
+  function nameColor(color, login, light) {
+    if (!/^#[0-9a-f]{6}$/i.test(color || '')) {
+      let h = 0;
+      for (const ch of login) h = (h * 31 + ch.charCodeAt(0)) | 0;
+      color = DEFAULT_NAME_COLORS[Math.abs(h) % DEFAULT_NAME_COLORS.length];
+    }
+    const key = color + (light ? 'l' : 'd');
+    let out = nameColors.get(key);
+    if (out) return out;
+    let rgb = [1, 3, 5].map((i) => parseInt(color.slice(i, i + 2), 16));
+    const lum = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+    if (!light && lum < 120) {
+      const k = (120 - lum) / (255 - lum); // mix toward white
+      rgb = rgb.map((c) => c + (255 - c) * k);
+    } else if (light && lum > 110) {
+      const k = 110 / lum; // mix toward black
+      rgb = rgb.map((c) => c * k);
+    }
+    out = `rgb(${rgb.map(Math.round).join(',')})`;
+    nameColors.set(key, out);
+    return out;
+  }
+
+  // The global badges and the channel's own (subscriber, bits), and the
+  // channel's id, once per channel. They're public, so the viewer's login
+  // stays out of the request. Never rejects: lines just go without badges
+  function loadBadges() {
+    const channel = state.channel;
+    if (chat.badgesFor === channel && chat.badgesPromise) return chat.badgesPromise;
+    chat.badgesFor = channel;
+    chat.badges = new Map();
+    const fields = 'setID version title image1x:imageURL(size:NORMAL) image2x:imageURL(size:DOUBLE)';
+    const p = gql({
+      query: `query($login:String!){badges{${fields}} user(login:$login){id broadcastBadges{${fields}}}}`,
+      variables: { login: channel },
+    }, { anonymous: true }).then((data) => {
+      if (chat.badgesPromise !== p) return;
+      const map = new Map();
+      // The channel's badges come last, so they win over the global ones
+      for (const b of [...(data?.data?.badges || []), ...(data?.data?.user?.broadcastBadges || [])]) {
+        if (b?.setID && b.image1x) map.set(`${b.setID}/${b.version}`, b);
+      }
+      chat.badges = map;
+      chat.channelId = data?.data?.user?.id || null;
+    }).catch((e) => {
+      log('Chat badges failed:', e);
+      if (chat.badgesPromise === p) chat.badgesPromise = null; // try again on the next load
+    });
+    chat.badgesPromise = p;
+    return p;
+  }
+
+  // ─── Chat replay: 7TV, BTTV and FFZ emotes ───────────────────────────────
+  // The replay shows the emotes the viewer's own chat shows, and only those.
+  // Each chat extension shows its service's emotes and, by default, others'
+  // too: 7TV shows 7TV's, BTTV's and FFZ's; BTTV shows BTTV's and FFZ's (from
+  // its own copy of FFZ's); FFZ shows FFZ's. Each set comes from the server
+  // the extension itself uses, so the replay contacts no server the viewer's
+  // extensions don't — and without any of them, none at all.
+
+  const BTTV_ZERO_WIDTH = new Set(['SoSnowy', 'IceCold', 'SantaHat', 'TopHat', 'ReinDeer', 'CandyCane', 'cvMask', 'cvHazmat']);
+
+  // Each extension leaves a mark on the page: 7TV and BTTV their CSS
+  // variables (7TV also its class on the chat list), FFZ its global
+  function chatExtensions() {
+    const css = getComputedStyle(chat.host || document.body);
+    return {
+      seventv: !!(css.getPropertyValue('--seventv-primary').trim() || document.querySelector('.seventv-chat-list')),
+      bttv: !!css.getPropertyValue('--bttv-brand-color').trim(),
+      ffz: !!window.FrankerFaceZ,
+    };
+  }
+
+  async function getJson(url) {
+    const res = await fetchWithTimeout(url);
+    if (!res.ok) throw new Error(`${res.status} ${url}`);
+    return res.json();
+  }
+
+  // Once per channel and set of extensions. Never rejects: words just stay
+  // words. A channel without emotes on a service answers 404, which only
+  // leaves that set empty
+  function loadEmotes() {
+    const channel = state.channel;
+    const ext = chatExtensions();
+    const key = [channel, ext.seventv, ext.bttv, ext.ffz].join('|');
+    if (chat.emotesKey === key && chat.emotesPromise) return chat.emotesPromise;
+    chat.emotesKey = key;
+    chat.emotes = new Map();
+    if (!ext.seventv && !ext.bttv && !ext.ffz) return (chat.emotesPromise = Promise.resolve());
+    const p = (async () => {
+      await loadBadges(); // it looks up the channel's id too
+      const id = chat.badgesFor === channel ? chat.channelId : null;
+      if (!id) throw new Error('no channel id');
+      const none = () => [];
+      const want7tv = ext.seventv;
+      const wantBttv = ext.seventv || ext.bttv;
+      const ffzApi = ext.seventv || ext.ffz; // BTTV alone uses its copy of FFZ's emotes
+      const sets = await Promise.all([
+        want7tv ? getJson('https://7tv.io/v3/emote-sets/global').then((d) => seventvEmotes(d?.emotes)).catch(none) : [],
+        want7tv ? getJson(`https://7tv.io/v3/users/twitch/${id}`).then((d) => seventvEmotes(d?.emote_set?.emotes)).catch(none) : [],
+        wantBttv ? getJson('https://api.betterttv.net/3/cached/emotes/global').then(bttvEmotes).catch(none) : [],
+        wantBttv ? getJson(`https://api.betterttv.net/3/cached/users/twitch/${id}`)
+          .then((d) => bttvEmotes([...(d?.channelEmotes || []), ...(d?.sharedEmotes || [])])).catch(none) : [],
+        ffzApi
+          ? getJson('https://api.frankerfacez.com/v1/set/global').then((d) => ffzEmotes(d, d?.default_sets)).catch(none)
+          : getJson('https://api.betterttv.net/3/cached/frankerfacez/emotes/global').then(ffzCopyEmotes).catch(none),
+        ffzApi
+          ? getJson(`https://api.frankerfacez.com/v1/room/id/${id}`).then((d) => ffzEmotes(d)).catch(none)
+          : getJson(`https://api.betterttv.net/3/cached/frankerfacez/users/twitch/${id}`).then(ffzCopyEmotes).catch(none),
+      ]);
+      if (chat.emotesPromise !== p) return;
+      const [stvGlobal, stvChannel, bttvGlobal, bttvChannel, ffzGlobal, ffzChannel] = sets;
+      // Least important first: the channel's emotes win over the global
+      // ones, and 7TV's over BTTV's over FFZ's
+      const map = new Map();
+      for (const set of [ffzGlobal, bttvGlobal, stvGlobal, ffzChannel, bttvChannel, stvChannel]) {
+        for (const e of set) map.set(e.code, e);
+      }
+      chat.emotes = map;
+      log(`Chat emotes: ${map.size} (7TV ${stvGlobal.length + stvChannel.length}, BTTV ${bttvGlobal.length + bttvChannel.length}, FFZ ${ffzGlobal.length + ffzChannel.length})`);
+    })().catch((e) => {
+      log('Chat emotes failed:', e);
+      if (chat.emotesPromise === p) chat.emotesPromise = null; // try again on the next load
+    });
+    chat.emotesPromise = p;
+    return p;
+  }
+
+  function seventvEmotes(list) {
+    const out = [];
+    for (const e of list || []) {
+      const host = e?.data?.host;
+      if (!e?.name || !host?.url) continue;
+      const file = host.files?.find((f) => f.name === '1x.webp');
+      out.push({
+        code: e.name,
+        url1: `https:${host.url}/1x.webp`,
+        url2: `https:${host.url}/2x.webp`,
+        height: file?.height,
+        zeroWidth: !!(e.data.flags & 256),
+      });
+    }
+    return out;
+  }
+
+  function bttvEmotes(list) {
+    return (list || []).filter((e) => e?.id && e.code).map((e) => ({
+      code: e.code,
+      url1: `https://cdn.betterttv.net/emote/${e.id}/1x.webp`,
+      url2: `https://cdn.betterttv.net/emote/${e.id}/2x.webp`,
+      height: 28,
+      zeroWidth: BTTV_ZERO_WIDTH.has(e.code),
+    }));
+  }
+
+  // FFZ's own API: sets of emoticons (only the default ones, for the global
+  // sets). Modifier emotes draw over the emote before them
+  function ffzEmotes(data, only) {
+    const keep = only && new Set(only.map(String));
+    const out = [];
+    for (const [setId, set] of Object.entries(data?.sets || {})) {
+      if (keep && !keep.has(setId)) continue;
+      for (const e of set?.emoticons || []) {
+        const urls = e?.animated || e?.urls;
+        if (!e?.name || !urls?.['1']) continue;
+        out.push({ code: e.name, url1: urls['1'], url2: urls['2'], height: e.height, zeroWidth: !!e.modifier });
+      }
+    }
+    return out;
+  }
+
+  // BTTV's copy of FFZ's emotes
+  function ffzCopyEmotes(list) {
+    return (list || []).filter((e) => e?.code && e.images?.['1x']).map((e) => ({
+      code: e.code, url1: e.images['1x'], url2: e.images['2x'], zeroWidth: false,
+    }));
   }
 
   // ─── Channel detection ─────────────────────────────────────────────────────
@@ -1774,6 +2379,7 @@
     if (state.vodVideo) { state.vodVideo.pause(); state.vodVideo.remove(); state.vodVideo = null; }
     unmuteNative();
     restorePlayPauseIcon();
+    stopChat();
     clearInterval(state.vodCheckInterval);
     state.vodCheckInterval = null;
     removeControls();

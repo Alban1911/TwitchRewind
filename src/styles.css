@@ -224,3 +224,86 @@
   border-radius: 50%;
   background: #eb0400;
 }
+
+/* --- Chat replay (covers Twitch's chat messages while rewinding) --- */
+/* Twitch's chat list hosts the panel; isolation keeps the panel's z-index
+   inside it, so Twitch's own popovers (emote picker, chat settings) and its
+   pinned messages, polls and predictions stay on top */
+.tr-chat-host {
+  position: relative;
+  isolation: isolate;
+}
+
+/* The panel inherits the chat list's font (Twitch's 14 px on 22 px lines),
+   then takes the size, font and line padding of the live chat's messages,
+   whoever draws them (see matchChatStyle) */
+.tr-chat {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  background: var(--color-background-base, #18181b);
+}
+
+.tr-chat-list {
+  flex: 1;
+  min-height: 0;
+  padding: 10px 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+/* Twitch's chat line, or the live chat's padding once measured */
+.tr-chat-line {
+  padding: var(--tr-chat-line-padding, 4px 16px);
+  overflow-wrap: anywhere;
+}
+
+/* The time each message was sent, muted like 7TV's timestamps */
+.tr-chat-timestamp {
+  margin-right: 5px;
+  color: var(--seventv-muted, var(--color-text-alt-2, #adadb8));
+  font-variant-numeric: tabular-nums;
+}
+
+.tr-chat-badge {
+  width: 18px;
+  height: 18px;
+  margin: 0 3px 1.5px 0;
+  vertical-align: middle;
+}
+
+.tr-chat-name {
+  font-weight: 700;
+}
+
+/* Emotes at their own size, as 7TV draws them (28 px for Twitch's and
+   BTTV's, up to 32 px for 7TV's and FFZ's), overhanging the line instead of
+   growing it. A zero-width emote stacks on the one before it */
+.tr-chat-emote-stack {
+  display: inline-grid;
+  margin: -5px 0;
+  vertical-align: middle;
+}
+
+.tr-chat-emote {
+  grid-area: 1 / 1;
+  place-self: center;
+}
+
+/* Where the newest message would be */
+.tr-chat-status {
+  position: absolute;
+  bottom: 16px;
+  left: 16px;
+  right: 16px;
+  color: var(--color-text-alt-2, #adadb8);
+  text-align: center;
+  pointer-events: none;
+}
+
+.tr-chat-status:empty {
+  display: none;
+}
