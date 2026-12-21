@@ -13,6 +13,7 @@
   const FETCH_TIMEOUT = 10000;
   const SEEK_STEP = 10;
   const MIN_REWIND_SEC = 15;
+  const UNLISTED_RETRY = 300; // s into a stream during which a missing recording is looked for again
   const HLS_RECOVERY_LIMIT = 3; // fatal-error recoveries allowed per minute
   const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -21,6 +22,8 @@
     channel: null,
     vodId: null,
     vodCreatedAt: null,
+    vodFolder: null,     // where an unlisted recording is on Twitch's CDN; null for a listed VOD
+    stream: null,        // the live stream: { id, createdAt, width, height, averageFPS, bitrate }
     vodGap: 0,           // s the clock runs ahead of the recording (see noteVodEnd)
     vodUrl: null,        // pre-fetched VOD playback URL
     isRewinding: false,
@@ -101,21 +104,57 @@
     return new Error(`${what} failed${data?.errors?.length ? `: ${data.errors[0].message}` : ''}`);
   }
 
-  // The VOD currently being recorded (= current live stream), or null when there
-  // is none. Throws when Twitch answers with a partial failure (HTTP 200 +
-  // errors, missing fields) — that must not count as "stream ended", or two
-  // hiccups in a row would tear the controls down mid-stream
+  // The recording of the current live stream, or null when there is none:
+  // { id, createdAt, stream, folder } — its VOD, or for a channel that lists
+  // none, the unlisted recording in `folder`. Throws when Twitch answers with a
+  // partial failure (HTTP 200 + errors, missing fields) — that must not count
+  // as "stream ended", or two hiccups in a row would tear the controls down
+  // mid-stream
   async function fetchCurrentVod(login) {
     const data = await gql({
-      query: `query($login:String!){user(login:$login){videos(first:5,sort:TIME,type:ARCHIVE){edges{node{id createdAt status}}}}}`,
+      query: `query($login:String!){user(login:$login){stream{id createdAt width height averageFPS bitrate} videos(first:5,sort:TIME,type:ARCHIVE){edges{node{id createdAt status}}}}}`,
       variables: { login },
     });
     const user = data?.data?.user;
     if (user === null && !data?.errors?.length) return null; // no such channel
     const edges = user?.videos?.edges;
     if (!Array.isArray(edges)) throw gqlError(data, 'VOD lookup');
-    const recording = edges.find((e) => e?.node?.status === 'RECORDING');
-    return recording ? recording.node : null;
+    const stream = user.stream;
+    const vod = edges.find((e) => e?.node?.status === 'RECORDING')?.node;
+    if (vod) return { id: vod.id, createdAt: vod.createdAt, stream, folder: null };
+    if (!stream && data.errors?.length) throw gqlError(data, 'Stream lookup');
+    return stream ? findUnlistedVod(login, stream) : null;
+  }
+
+  // The servers Twitch records streams on
+  const VOD_HOSTS = [
+    'd1m7jfoe9zdc1j', 'd3fi1amfgojobc', 'd2vi6trrdongqn', 'd3stzm2eumvgb4', 'd2nvs31859zcd8', 'd3vd9lfkzbru3h', 'dgeft87wbj63p',
+  ].map((id) => `https://${id}.cloudfront.net`);
+
+  const unlisted = { name: null, folder: null }; // the last stream looked up
+
+  // Twitch also records most streams of channels that list no VOD. The
+  // recording's folder is named after the stream; which server has it isn't
+  // known, so all are asked — once per stream, or every check early on, as the
+  // recording takes a moment to show up
+  async function findUnlistedVod(login, stream) {
+    const started = Math.floor(Date.parse(stream.createdAt) / 1000);
+    const name = `${login}_${stream.id}_${started}`;
+    if (unlisted.name !== name || (!unlisted.folder && Date.now() / 1000 - started < UNLISTED_RETRY)) {
+      const sha1 = new Uint8Array(await crypto.subtle.digest('SHA-1', new TextEncoder().encode(name)));
+      const hash = [...sha1].map(hexByte).join('').slice(0, 20);
+      let answers = 0;
+      const folder = await Promise.any(VOD_HOSTS.map(async (host) => {
+        const url = `${host}/${hash}_${name}`;
+        const segment = await firstSegment(`${url}/chunked/index-dvr.m3u8`);
+        answers++;
+        if (!segment) throw new Error('not there');
+        return url;
+      })).catch(() => null);
+      if (!folder && answers < VOD_HOSTS.length) throw new Error('recording servers unreachable');
+      Object.assign(unlisted, { name, folder });
+    }
+    return unlisted.folder && { id: name, createdAt: stream.createdAt, stream, folder: unlisted.folder };
   }
 
   async function fetchVodToken(vodId) {
@@ -136,57 +175,79 @@
     return `https://usher.ttvnw.net/vod/${vodId}.m3u8?${p}`;
   }
 
-  // ─── Sub-only VOD fallback (direct CDN) ───────────────────────────────────
+  // ─── Direct CDN playback (sub-only VODs and unlisted recordings) ──────────
 
-  async function fetchVodMetadata(vodId) {
-    const data = await gql({
-      query: `query{video(id:"${vodId}"){broadcastType createdAt seekPreviewsURL owner{login}}}`,
-    });
-    return data?.data?.video;
+  // A VOD's folder on the CDN, from the URL of its storyboards (always public)
+  async function fetchVodFolder(vodId) {
+    const data = await gql({ query: `query{video(id:"${vodId}"){seekPreviewsURL}}` });
+    const url = data?.data?.video?.seekPreviewsURL;
+    return url?.includes('/storyboards') ? url.split('/storyboards')[0] : null;
   }
 
-  function buildDirectVodUrl(meta, vodId, quality) {
-    if (!meta?.seekPreviewsURL) return null;
-    const url = new URL(meta.seekPreviewsURL);
-    const domain = url.host;
-    const parts = url.pathname.split('/');
-    const sbIdx = parts.findIndex((p) => p.includes('storyboards'));
-    if (sbIdx < 1) return null;
-    const vodSpecialId = parts[sbIdx - 1];
-    const type = (meta.broadcastType || '').toLowerCase();
-    if (type === 'highlight') {
-      return `https://${domain}/${vodSpecialId}/${quality}/highlight-${vodId}.m3u8`;
-    }
-    return `https://${domain}/${vodSpecialId}/${quality}/index-dvr.m3u8`;
-  }
+  // The renditions Twitch records: [name, width, height, fps, ~kbps].
+  // `chunked` is the source: these are its usual values
+  const VOD_QUALITIES = [
+    ['chunked', 1920, 1080, 60, 8000],
+    ['1080p60', 1920, 1080, 60, 6000],
+    ['720p60', 1280, 720, 60, 3400],
+    ['720p30', 1280, 720, 30, 2400],
+    ['480p30', 852, 480, 30, 1400],
+    ['360p30', 640, 360, 30, 700],
+    ['160p30', 284, 160, 30, 290],
+  ];
 
-  const VOD_QUALITIES = ['chunked', '1080p60', '720p60', '480p30', '360p30', '160p30'];
-
-  async function findDirectVodUrl(vodId) {
-    const meta = await fetchVodMetadata(vodId);
-    if (!meta?.seekPreviewsURL) return null;
-    for (const q of VOD_QUALITIES) {
-      const url = buildDirectVodUrl(meta, vodId, q);
-      if (!url) continue;
+  // A master playlist (blob URL) of the renditions in `folder`, like the one
+  // Twitch gives for a listed VOD, so quality adapts and can be picked. Null
+  // when there's nothing to play
+  async function directVodUrl(folder, stream) {
+    const variants = await Promise.all(VOD_QUALITIES.map(async ([name, width, height, fps, kbps]) => {
       try {
-        // Not HEAD: Twitch's CDN answers it without CORS headers, so it fails here
-        const res = await fetchWithTimeout(url);
-        if (!res.ok) continue;
-        const { segments } = parseMediaPlaylist(await res.text(), url);
-        if (!segments.length) continue;
-        // The source can be HEVC, which not every browser plays: take the best H.264
-        if (segments[0].init && (await fetchMp4Init(segments[0].init)).error) continue;
-        log('Direct CDN quality found:', q);
-        return url;
-      } catch (_) {}
+        const url = `${folder}/${name}/index-dvr.m3u8`;
+        const segment = await firstSegment(url);
+        // The source can be HEVC, which not every browser plays
+        if (!segment || (segment.init && (await fetchMp4Init(segment.init)).error)) return '';
+        if (name === 'chunked' && stream?.height) {
+          ({ width, height } = stream);
+          fps = stream.averageFPS || fps;
+          kbps = stream.bitrate || kbps;
+        }
+        return `#EXT-X-STREAM-INF:BANDWIDTH=${Math.round(kbps * 1000)},RESOLUTION=${width}x${height},FRAME-RATE=${fps}\n${url}\n`;
+      } catch (_) { return ''; }
+    }));
+    const found = variants.filter(Boolean);
+    if (!found.length) return null;
+    log('Direct CDN qualities found:', found.length);
+    return URL.createObjectURL(new Blob(['#EXTM3U\n', ...found], { type: 'application/vnd.apple.mpegurl' }));
+  }
+
+  // First segment of a CDN playlist, or null when it isn't there or is still
+  // empty. Reads only the beginning: a long recording's is hundreds of KB.
+  // Not with HEAD: the CDN answers it without CORS headers, so it fails here
+  async function firstSegment(url) {
+    const res = await fetchWithTimeout(url);
+    const reader = res.body?.getReader();
+    const decoder = new TextDecoder();
+    let text = '';
+    while (res.ok && reader) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      text += decoder.decode(value, { stream: true });
+      const { segments } = parseMediaPlaylist(text, url);
+      if (segments.length) {
+        reader.cancel().catch(() => {});
+        return segments[0];
+      }
     }
     return null;
   }
 
-  // Playable URL for a VOD: the usher playlist when the token grants access,
-  // otherwise a direct CDN playlist (sub-only VODs). Touches no state, so
-  // callers re-check staleness once after it resolves
+  // Playable URL for a recording: the usher playlist when the token grants
+  // access, otherwise straight from the CDN (sub-only VODs, unlisted
+  // recordings). Changes no state, so callers re-check staleness once after it
+  // resolves
   async function resolveVodUrl(vodId) {
+    const { vodFolder, stream } = state;
+    if (vodFolder) return directVodUrl(vodFolder, stream);
     const tok = await fetchVodToken(vodId);
     if (tok) {
       const url = vodPlaylistUrl(vodId, tok.value, tok.signature);
@@ -195,7 +256,8 @@
         if (check.ok) return url;
       } catch (_) {}
     }
-    return findDirectVodUrl(vodId);
+    const folder = await fetchVodFolder(vodId);
+    return folder && directVodUrl(folder, stream);
   }
 
   // ─── DOM helpers ────────────────────────────────────────────────────────────
@@ -315,7 +377,7 @@
 
   function hookCopyUrl() {
     document.addEventListener('click', (e) => {
-      if (!state.isRewinding || !state.vodVideo || !state.vodId) return;
+      if (!state.isRewinding || !state.vodVideo || !state.vodId || state.vodFolder) return; // unlisted: no page to link to
 
       // Look for "Copy URL at..." menu item
       const item = e.target.closest('[data-a-target="player-settings-menu-item-copy-url"]');
@@ -671,24 +733,18 @@
   }
 
   async function previewPlaylistCandidates(vodUrl) {
-    if (vodUrl.includes('usher.ttvnw.net')) {
-      const res = await fetchWithTimeout(vodUrl);
-      if (!res.ok) throw new Error(`master playlist HTTP ${res.status}`);
-      const lines = (await res.text()).split('\n');
-      const variants = [];
-      lines.forEach((line, i) => {
-        const res = line.startsWith('#EXT-X-STREAM-INF:') && line.match(/RESOLUTION=\d+x(\d+)/); // skips audio_only
-        const uri = (lines[i + 1] || '').trim();
-        if (res && uri && !uri.startsWith('#')) {
-          variants.push({ avc: /avc1/.test(line) ? 0 : 1, height: +res[1], url: new URL(uri, vodUrl).href });
-        }
-      });
-      return variants.sort((a, b) => a.avc - b.avc || a.height - b.height).map((v) => v.url);
-    }
-    // Direct CDN playlist (sub-only VODs): .../<quality>/index-dvr.m3u8
-    const QUALITY_PATH = /\/[^/]+\/index-dvr\.m3u8$/;
-    if (!QUALITY_PATH.test(vodUrl)) return [vodUrl];
-    return [...VOD_QUALITIES].reverse().map((q) => vodUrl.replace(QUALITY_PATH, `/${q}/index-dvr.m3u8`));
+    const res = await fetchWithTimeout(vodUrl);
+    if (!res.ok) throw new Error(`master playlist HTTP ${res.status}`);
+    const lines = (await res.text()).split('\n');
+    const variants = [];
+    lines.forEach((line, i) => {
+      const size = line.startsWith('#EXT-X-STREAM-INF:') && line.match(/RESOLUTION=\d+x(\d+)/); // skips audio_only
+      const uri = (lines[i + 1] || '').trim();
+      if (size && uri && !uri.startsWith('#')) {
+        variants.push({ avc: /avc1/.test(line) ? 0 : 1, height: +size[1], url: new URL(uri, vodUrl).href });
+      }
+    });
+    return variants.sort((a, b) => a.avc - b.avc || a.height - b.height).map((v) => v.url);
   }
 
   // Segments: { start (s), url, init (init segment's URL, for fMP4), part (how
@@ -1920,9 +1976,10 @@
     chat.seen.clear();
   }
 
-  // Runs every UI tick and on every seek of the VOD video
+  // Runs every UI tick and on every seek of the VOD video. Twitch gives no chat
+  // for an unlisted recording: the live chat stays
   function syncChat() {
-    if (!state.isRewinding) {
+    if (!state.isRewinding || state.vodFolder) {
       if (chat.root) stopChat();
       return;
     }
@@ -2400,12 +2457,17 @@
       if (epoch !== navEpoch) return;
       if (vod) {
         const isNew = state.vodId !== vod.id;
+        state.vodMisses = 0;
+        // The stream's recording got listed (or unlisted) mid-rewind: carry on
+        // with the one playing, and switch once back to live
+        if (isNew && vod.stream && vod.stream.id === state.stream?.id && (state.isRewinding || state.loadingRewind)) return;
         state.vodId = vod.id;
         state.vodCreatedAt = vod.createdAt;
-        state.vodMisses = 0;
+        state.vodFolder = vod.folder;
+        state.stream = vod.stream;
         if (isNew) {
           // New recording (e.g. stream restarted) — drop preloaded state for the old VOD
-          log('VOD found:', vod.id);
+          log(vod.folder ? 'Unlisted recording found:' : 'VOD found:', vod.id);
           if (state.isRewinding || state.loadingRewind) goLive();
           state.vodUrl = null;
           state.vodGap = 0;
@@ -2422,6 +2484,8 @@
         if (state.vodMisses >= 2 && !state.isRewinding) {
           state.vodId = null;
           state.vodCreatedAt = null;
+          state.vodFolder = null;
+          state.stream = null;
           removeControls();
           // Free what was kept for this recording: the VOD player kept warm
           // for the next rewind (its buffer) and the preview frames
@@ -2471,6 +2535,8 @@
     state.channel = null;
     state.vodId = null;
     state.vodCreatedAt = null;
+    state.vodFolder = null;
+    state.stream = null;
     state.vodGap = 0;
     state.vodUrl = null;
   }
