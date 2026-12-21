@@ -1,78 +1,109 @@
-<p align="center">
-  <img src="icons/icon128.png" alt="Twitch Rewind" width="96" height="96">
-</p>
+# Twitch Rewind
 
-<h1 align="center">Twitch Rewind</h1>
+A browser extension for Chrome, other Chromium browsers and Firefox. It lets you rewind live Twitch streams and watch subscriber-only VODs without a subscription.
 
-<p align="center">
-  <strong>Rewind any live Twitch stream and unlock sub-only VODs.</strong><br>
-  A lightweight extension for Chrome/Chromium and Firefox that adds the same seekbar as Twitch's own rewind to every live stream — plus frame previews Twitch doesn't have, and the chat as it was at that moment — and plays subscriber-only VODs, no subscription needed.
-</p>
-
-<p align="center">
-  <img src="docs/screenshot-rewind.jpg" width="700" alt="Rewinding a live stream: hovering the seekbar shows a preview of that moment, and LIVE jumps back to the live edge">
-</p>
+![A live stream being rewound: hovering the seekbar shows a preview of that moment, and the LIVE button returns to the live stream](docs/screenshot-rewind.jpg)
 
 ## Features
 
-- **The same seekbar as Twitch's own rewind** — Twitch keeps its rewind for Turbo users and some subscribers, on Affiliate and Partner channels only; this brings the same bar to any live stream that saves its VODs, small channels included, down to the colors, thumb, time balloon and LIVE badge
-- **Previews Twitch doesn't have** — Twitch's bar only shows a time; hover this one to see the frame at that moment (one every 2 seconds), and click to rewind to exactly that frame
-- **Chat replay** — while you rewind, the chat shows the messages from that moment, in step with the video, with timestamps, Twitch's badges and name colors, and the emotes your chat shows (Twitch's, plus 7TV, BTTV and FFZ if you use them)
-- **Sub-only VODs** — watch subscriber-only VODs without subscribing
+- **Rewind live streams.** A seekbar in Twitch's own player lets you go back to any moment since the stream started. It looks and works like Twitch's own rewind, which is reserved for Turbo users and some subscribers.
+- **Previews.** Hover the seekbar to see the frame at that moment, usually one every 2 seconds. Click to play from that frame.
+- **Chat replay.** While you rewind, the chat shows the messages from that moment, with their time, badges, name colors and emotes.
+- **Subscriber-only VODs.** They play like any other VOD, both on their own page and when you rewind a live stream.
 
 ## Installation
 
-> Not on any store yet — install it manually:
+The extension is not in any store yet, so it has to be installed by hand. Download [TwitchRewind.zip](https://github.com/Alban1911/TwitchRewind/releases/latest/download/TwitchRewind.zip) from the [latest release](https://github.com/Alban1911/TwitchRewind/releases/latest) and unzip it into a `TwitchRewind` folder.
 
-Download **[TwitchRewind.zip](https://github.com/Alban1911/TwitchRewind/releases/latest/download/TwitchRewind.zip)** from the [latest release](https://github.com/Alban1911/TwitchRewind/releases/latest), then unzip it into a `TwitchRewind` folder.
+### Chrome and Chromium browsers
 
-### Chrome / Chromium
+Requires version 111 or later.
 
-1. Open `chrome://extensions`
-2. Enable **Developer mode** (top-right toggle)
-3. Click **Load unpacked** and select the `TwitchRewind` folder
+1. Open `chrome://extensions`.
+2. Turn on **Developer mode** (top right).
+3. Click **Load unpacked** and select the `TwitchRewind` folder.
+
+Keep the folder: the browser loads the extension from it.
 
 ### Firefox
 
-Requires Firefox 128 or later. Firefox only keeps signed add-ons installed, and Twitch Rewind isn't signed yet, so load it as a temporary add-on:
+Requires version 128 or later. The extension is not signed, so Firefox only accepts it as a temporary add-on:
 
-1. Open `about:debugging#/runtime/this-firefox`
-2. Click **Load Temporary Add-on…** and select the `manifest.json` file in the `TwitchRewind` folder
+1. Open `about:debugging#/runtime/this-firefox`.
+2. Click **Load Temporary Add-on** and select `manifest.json` in the `TwitchRewind` folder.
 
-Temporary add-ons are removed when Firefox closes, so repeat these steps after a restart. Firefox Developer Edition, Nightly and ESR can keep it installed instead: set `xpinstall.signatures.required` to `false` in `about:config`, rename `TwitchRewind.zip` to `TwitchRewind.xpi` and open it in Firefox.
+Firefox removes temporary add-ons when it closes, so repeat these steps after a restart.
+
+Firefox Developer Edition, Nightly and ESR can keep it installed. In `about:config`, set `xpinstall.signatures.required` to `false`, then rename `TwitchRewind.zip` to `TwitchRewind.xpi` and open it in Firefox.
+
+### Updating
+
+The extension does not update itself. Download the latest release, replace the contents of the folder, reload the extension from the extensions page, then refresh your Twitch tabs.
 
 ## Usage
 
-1. Open any **live** Twitch channel
-2. A seekbar and a **LIVE** badge appear in the player controls, with the look of Twitch's own rewind
-3. **Hover the seekbar** to preview any moment of the stream (a frame every 2 seconds), then **click or drag** to rewind — the channel's VOD plays from exactly the frame you saw
-4. The chat replays the messages from that moment as the video plays
-5. Click **LIVE ⏭** (or the red dot at the end of the seekbar) to jump back to the live edge, and to the live chat
+1. Open a live channel. The seekbar and a **LIVE** badge appear in the player controls.
+2. Hover the seekbar to preview a moment, then click or drag to go there.
+3. Click **LIVE**, or the red dot at the end of the seekbar, to return to the live stream and its chat.
 
-While rewinding:
+Twitch's own play, volume and quality controls work on the rewind too.
+
+### Keyboard shortcuts
+
+These work while you rewind:
 
 | Key | Action |
 |---|---|
-| `Space` / `K` | Play / Pause |
-| `←` / `→` | Seek 10s back / forward |
-| `M` | Mute / Unmute |
-| `,` / `.` | Slower / faster playback |
+| `Space` or `K` | Play or pause |
+| `Left` / `Right` | Go back or forward 10 seconds |
+| `,` / `.` | Slow down or speed up (0.25x to 2x) |
+| `M` | Mute or unmute |
 
-Volume, quality, and play/pause keep working through Twitch's native controls the whole time.
+### Turning it off
 
-## Good to know
+Click the extension's icon and switch off **Enable rewind**. Subscriber-only VODs stay unlocked. To turn everything off, disable the extension in your browser.
 
-- The streamer must have VOD saving enabled — otherwise there's nothing to rewind
-- You can seek up to ~15 seconds behind the live edge (recent VOD segments take a moment to become available)
-- Seekbar previews download a single frame for the spot you hover (streams have one every 2 seconds) — tens of KB, or a few hundred KB on channels without transcodes — and are cached
-- Chat replay shows Twitch's emotes, plus the 7TV, BTTV and FFZ emotes your own chat shows if you use those extensions, loaded from the same servers they use. Without them, it contacts only Twitch
-- Messages you send while rewinding go to the live chat
-- Where Twitch shows you its own rewind (on Affiliate and Partner channels, with Turbo, or as a subscriber when the channel gives subscribers ad-free viewing), the extension steps aside and leaves you Twitch's seekbar
-- No tracking, no analytics
+## Which channels work
+
+Twitch has to be recording the stream, which it does for most channels.
+
+| Channel | Rewind | Chat replay |
+|---|---|---|
+| Lists its VODs | Yes | Yes |
+| Has subscriber-only VODs | Yes | Yes |
+| Does not list its VODs, but Twitch records the stream | Yes | No, the chat stays live |
+| Is not recorded by Twitch | No | No |
+
+Twitch has its own rewind on Affiliate and Partner channels, for Turbo users and for some subscribers. When it gives you that one, the extension leaves Twitch's seekbar in place and does not add its own.
+
+## Limitations
+
+- You can rewind to about 15 seconds behind live at the closest, because Twitch takes a moment to publish the recording.
+- The seekbar only appears on a channel's main page (`twitch.tv/channel`), not in embedded or pop-out players.
+- You cannot start a rewind while an ad is playing. The seekbar comes back when the ad ends.
+- Leaving the channel ends the rewind, including when a raid takes you to another one.
+- When a stream's source is in HEVC (1440p streams, for example), the rewind plays the best H.264 version instead, usually 1080p.
+- Messages you send while rewinding go to the live chat.
+- In Firefox, previews need version 130 or later. Before that, the seekbar only shows the time.
+
+## Privacy
+
+- There is no tracking and there are no analytics.
+- The extension only contacts Twitch and the servers Twitch streams from. Your Twitch login is only ever sent to Twitch.
+- 7TV, BTTV and FFZ emotes appear in the chat replay only if you use those extensions. They are loaded from the servers those extensions already use.
+- Opening a channel downloads no video from the recording. That starts when you hover the seekbar or rewind. Each preview is a single frame, from tens to a few hundred KB.
+- The extension asks for access to `twitch.tv`, where it runs, and to browser storage, where it remembers whether rewind is on.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how the extension works and how to set it up for development. To report a bug or suggest a feature, [open an issue](https://github.com/Alban1911/TwitchRewind/issues).
 
 ## Credits
 
-The sub-only VOD unlock is inspired by [TwitchNoSub](https://github.com/besuper/TwitchNoSub) by [@besuper](https://github.com/besuper).
+- The subscriber-only VOD unlock is inspired by [TwitchNoSub](https://github.com/besuper/TwitchNoSub) by [@besuper](https://github.com/besuper).
+- Video playback uses [hls.js](https://github.com/video-dev/hls.js), under the Apache 2.0 license.
+
+This project is not affiliated with Twitch.
 
 ## License
 
