@@ -1,8 +1,17 @@
-# Twitch Rewind
+<p align="center">
+  <img src="icons/icon128.png" alt="Twitch Rewind logo" width="96" height="96">
+</p>
 
-A browser extension for Chrome, other Chromium browsers and Firefox. It lets you rewind live Twitch streams and watch subscriber-only VODs without a subscription.
+<h1 align="center">Twitch Rewind</h1>
 
-![A live stream being rewound: hovering the seekbar shows a preview of that moment, and the LIVE button returns to the live stream](docs/screenshot-rewind.jpg)
+<p align="center">
+  A browser extension for Chrome, other Chromium browsers and Firefox.<br>
+  It lets you rewind live Twitch streams and watch subscriber-only VODs without a subscription.
+</p>
+
+<p align="center">
+  <img src="docs/screenshot-rewind.jpg" width="700" alt="A live stream being rewound: hovering the seekbar shows a preview of that moment, and the LIVE button returns to the live stream">
+</p>
 
 ## Features
 
