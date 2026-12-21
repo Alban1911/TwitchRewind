@@ -21,6 +21,7 @@
     channel: null,
     vodId: null,
     vodCreatedAt: null,
+    vodGap: 0,           // s the clock runs ahead of the recording (see noteVodEnd)
     vodUrl: null,        // pre-fetched VOD playback URL
     isRewinding: false,
     hlsInstance: null,
@@ -64,9 +65,24 @@
     return `${pad(h)}:${pad(m)}:${pad(s)}`;
   }
 
-  function elapsed() {
-    if (!state.vodCreatedAt) return 0;
+  function clockElapsed() {
     return (Date.now() - new Date(state.vodCreatedAt).getTime()) / 1000;
+  }
+
+  // How long the recording is by now
+  function elapsed() {
+    return state.vodCreatedAt ? clockElapsed() - state.vodGap : 0;
+  }
+
+  // Every playlist read tells where the recording ends (`end`, in s). That's
+  // normally within ~12 s of the clock, but a recording skips the time the
+  // streamer was disconnected, and the viewer's clock can be off. The end moves
+  // in ~10 s steps, so changes that small are ignored
+  function noteVodEnd(end) {
+    if (!state.vodCreatedAt || !(end > 0)) return;
+    const drift = clockElapsed() - end;
+    const gap = Math.abs(drift) > MIN_REWIND_SEC ? drift : 0;
+    if (Math.abs(gap - state.vodGap) > MIN_REWIND_SEC) state.vodGap = gap;
   }
 
   // ─── GQL ────────────────────────────────────────────────────────────────────
@@ -153,8 +169,15 @@
       const url = buildDirectVodUrl(meta, vodId, q);
       if (!url) continue;
       try {
-        const res = await fetchWithTimeout(url, { method: 'HEAD' });
-        if (res.ok) { log('Direct CDN quality found:', q); return url; }
+        // Not HEAD: Twitch's CDN answers it without CORS headers, so it fails here
+        const res = await fetchWithTimeout(url);
+        if (!res.ok) continue;
+        const { segments } = parseMediaPlaylist(await res.text(), url);
+        if (!segments.length) continue;
+        // The source can be HEVC, which not every browser plays: take the best H.264
+        if (segments[0].init && (await fetchMp4Init(segments[0].init)).error) continue;
+        log('Direct CDN quality found:', q);
+        return url;
       } catch (_) {}
     }
     return null;
@@ -246,21 +269,18 @@
         return;
       }
 
-      // Parse resolution from text like "1080p60", "720p60 (Source)", "480p30"
-      const match = text.match(/(\d{3,4})p/);
+      // Parse resolution and frame rate from text like "1080p60 (Source)", "480p"
+      const match = text.match(/(\d{3,4})p(\d{2})?/);
       if (!match) return;
-      const targetHeight = parseInt(match[1], 10);
+      const height = parseInt(match[1], 10);
+      const fps = match[2] ? parseInt(match[2], 10) : 0;
 
-      // Find matching HLS level by height
-      let bestIdx = -1;
-      for (let i = 0; i < levels.length; i++) {
-        if (levels[i].height === targetHeight) { bestIdx = i; break; }
-      }
-
-      // If "source" in text, pick highest quality
-      if (bestIdx === -1 && text.includes('source')) {
-        bestIdx = 0; // levels[0] is typically the highest quality
-      }
+      // hls.js sorts levels from lowest to highest quality. The VOD can lack the
+      // live player's one (an HEVC source): the closest below then
+      let bestIdx = text.includes('source')
+        ? levels.length - 1
+        : levels.findIndex((l) => l.height === height && (!fps || Math.round(l.frameRate) === fps));
+      if (bestIdx === -1) bestIdx = levels.findLastIndex((l) => l.height <= height);
 
       if (bestIdx !== -1) {
         hls.currentLevel = bestIdx;
@@ -401,7 +421,7 @@
   // Seek while dragging: directly once the VOD is ready, otherwise queue it
   // for the MANIFEST_PARSED handler of the load in flight
   function dragSeek(sec) {
-    if (state.isRewinding && state.hlsReady && state.vodVideo) state.vodVideo.currentTime = sec;
+    if (state.isRewinding && state.hlsReady && state.vodVideo) seekVod(sec);
     else if (state.loadingRewind || state.isRewinding) state.pendingSeek = sec;
   }
 
@@ -455,7 +475,7 @@
 
   const preview = {
     gen: 0,            // bumped by resetPreview so stale async work bails out
-    source: null,      // preview rendition: { url, segments, end, init, videoPid, origin, byteRate, layout, misses, gridless, fetchedAt }
+    source: null,      // preview rendition: { url, segments, end, parts, byteRate, layout, misses, gridless, fetchedAt }
     retryAt: 0,        // previews are off until then (no usable rendition, error)
     loading: false,    // a fetch is in flight
     cache: new Map(),  // anchor key -> { canvas, time }
@@ -567,6 +587,7 @@
         const source = src ? await refreshPreviewSource(src) : await loadPreviewSource(state.vodUrl);
         if (gen !== preview.gen) return;
         preview.source = source;
+        noteVodEnd(source.end);
       }
       const anchor = anchorAt(sec);
       if (!preview.cache.has(anchor.key)) {
@@ -601,30 +622,43 @@
       if (!res.ok) continue;
       const source = parseMediaPlaylist(await res.text(), url);
       if (!source.segments.length) continue;
-      if (source.init) { // fMP4: codec, decoder config and timescale come from the init segment
-        const initRes = await fetchWithTimeout(source.init);
-        const init = initRes.ok && mp4Init(new Uint8Array(await initRes.arrayBuffer()));
-        if (!init || init.error) continue; // e.g. an HEVC rendition: try the next one
-        source.init = init;
-      }
-      // Time origin: timestamp of the VOD's first frame, so a keyframe's own
-      // timestamp tells where it sits in the VOD (and, for TS, the video pid).
+      source.parts = new Map();
+      const first = await previewPart(source, 0);
+      if (!first) continue; // e.g. an HEVC rendition: try the next one
       // Segment 0's size gives the rendition's byte rate, used to aim at
       // keyframes inside segments (segment sizes vary by only a few %)
-      const first = await readRange(source.segments[0].url, 0, source.init
-        ? (b) => mp4Keyframe(b, source.init, true)
-        : (b) => tsKeyframe(b, null), true);
-      if (!first) continue;
       const firstDuration = source.segments.length > 1 ? source.segments[1].start : source.end;
       source.url = url;
-      source.videoPid = first.videoPid;
-      source.origin = first.ticks;
       source.byteRate = first.size > 0 && firstDuration > 0 ? first.size / firstDuration : null;
       source.gridless = !source.byteRate; // can't aim inside segments: their first frames only
       source.fetchedAt = Date.now();
       return source;
     }
     throw new Error('no usable rendition');
+  }
+
+  // What it takes to read the frames of segment `index`: the init segment (fMP4:
+  // codec, decoder config, timescale) or video pid (TS), and the time origin —
+  // the timestamp of the first frame, so a keyframe's own timestamp tells where
+  // it sits in the VOD. All of it starts over at each discontinuity (a stream
+  // that dropped and resumed), so it's read once per part of the playlist. The
+  // first frame isn't always a keyframe there. Null when the rendition isn't H.264
+  async function previewPart(src, index) {
+    const { part } = src.segments[index];
+    if (src.parts.has(part)) return src.parts.get(part);
+    const { start, url, init: initUrl } = src.segments.find((s) => s.part === part);
+    const init = initUrl ? await fetchMp4Init(initUrl) : null;
+    if (init?.error) return null;
+    const first = await readRange(url, 0, init ? (b) => mp4Keyframe(b, init, true, () => 'take') : (b) => tsKeyframe(b, null), true);
+    if (!first) return null;
+    const info = { start, init, videoPid: first.videoPid, origin: first.ticks, size: first.size };
+    src.parts.set(part, info);
+    return info;
+  }
+
+  async function fetchMp4Init(url) {
+    const res = await fetchWithTimeout(url);
+    return res.ok ? mp4Init(new Uint8Array(await res.arrayBuffer())) : { error: `init segment HTTP ${res.status}` };
   }
 
   // The recording grows: re-read the same rendition's playlist, keeping what
@@ -657,9 +691,11 @@
     return [...VOD_QUALITIES].reverse().map((q) => vodUrl.replace(QUALITY_PATH, `/${q}/index-dvr.m3u8`));
   }
 
+  // Segments: { start (s), url, init (init segment's URL, for fMP4), part (how
+  // many discontinuities come before it) }
   function parseMediaPlaylist(text, url) {
     const segments = [];
-    let t = 0, duration = 0, init = null;
+    let t = 0, duration = 0, init = null, part = 0;
     for (const raw of text.split('\n')) {
       const line = raw.trim();
       if (line.startsWith('#EXTINF:')) {
@@ -667,13 +703,15 @@
       } else if (line.startsWith('#EXT-X-MAP:')) {
         const m = line.match(/URI="([^"]+)"/);
         if (m) init = new URL(m[1], url).href;
+      } else if (line === '#EXT-X-DISCONTINUITY') {
+        part++;
       } else if (line && !line.startsWith('#')) {
         // DMCA-muted parts are listed as -unmuted but served as -muted (see vod-unlock.js)
-        segments.push({ start: t, url: new URL(line.replace(/-unmuted/g, '-muted'), url).href });
+        segments.push({ start: t, url: new URL(line.replace(/-unmuted/g, '-muted'), url).href, init, part });
         t += duration;
       }
     }
-    return { segments, end: t, init };
+    return { segments, end: t };
   }
 
   // Decodes the keyframe of `anchor` -> { canvas, time }
@@ -686,13 +724,21 @@
   async function findAnchorKeyframe(anchor) {
     const src = preview.source;
     const url = src.segments[anchor.index].url;
-    const timescale = src.init ? src.init.timescale : 90000;
-    const secondsOf = (ticks) => {
-      const delta = ticks - src.origin;
-      return (src.init ? delta : ((delta % PTS_WRAP) + PTS_WRAP) % PTS_WRAP) / timescale;
-    };
+    const part = await previewPart(src, anchor.index);
+    if (!part) throw new Error('no H.264 video in this part of the recording');
+    const { init, videoPid } = part;
+    const timescale = init ? init.timescale : 90000;
     const target = anchor.start + anchor.k * KEYFRAME_INTERVAL;
-    if (anchor.k > 0 && src.byteRate) {
+    const segEnd = anchor.index + 1 < src.segments.length ? src.segments[anchor.index + 1].start : src.end;
+    const secondsOf = (ticks) => {
+      let delta = ticks - part.origin;
+      // MPEG-TS timestamps start over every 26.5 h: count the turns that bring
+      // this one closest to the target
+      if (!init) delta -= Math.round((delta - (target - part.start) * timescale) / PTS_WRAP) * PTS_WRAP;
+      return part.start + delta / timescale;
+    };
+    const aimed = anchor.k > 0 && !!src.byteRate;
+    if (aimed) {
       // Jump close to the keyframe instead of reading the segment from its
       // start: segments are near-constant bitrate, so its byte position is
       // ~byte rate x its time into the segment. Renditions lay segments out
@@ -702,19 +748,19 @@
       // after all later): a little early, read on (frames before the
       // keyframe are skipped); far too early or past it, aim again
       let judged = false; // a frame was read in this attempt
+      const farEarly = Math.max(1, 65536 / src.byteRate); // s: under 64 KB, reading on beats aiming again
       const aim = (ticks, key, first) => {
         judged = true;
         const offset = secondsOf(ticks) - target;
-        if (offset <= -1) return first ? 'early' : 'skip';
+        if (offset <= -1) return first && offset <= -farEarly ? 'early' : 'skip';
         if (key && offset <= 1) return 'take';
         if (first && offset > 0.01) return 'past';
         return offset > 1 ? 'missing' : 'skip'; // no keyframe where the 2 s grid says
       };
-      const parse = src.init ? (b) => mp4Keyframe(b, src.init, false, aim) : (b) => tsKeyframe(b, src.videoPid, aim);
+      const parse = init ? (b) => mp4Keyframe(b, init, false, aim) : (b) => tsKeyframe(b, videoPid, aim);
       const expected = src.byteRate * (src.layout || 1) * anchor.k * KEYFRAME_INTERVAL;
       const packet = (x) => Math.max(0, Math.floor(x / 188) * 188); // TS packet boundary
       const into = target - anchor.start; // the keyframe's time into the segment
-      const segEnd = anchor.index + 1 < src.segments.length ? src.segments[anchor.index + 1].start : src.end;
       let lo = { b: 0, t: 0 }, hi = null; // a byte position seen before the keyframe / after it, and its time
       let from = packet(expected - 16384 - expected * (src.layout ? 0.05 : 0.12));
       for (let attempt = 0; attempt < 4; attempt++) {
@@ -737,17 +783,22 @@
         const rate = hi ? (hi.b - lo.b) / (hi.t - lo.t) : lo.t > 1 ? lo.b / lo.t : src.byteRate * (src.layout || 1);
         from = Math.max(lo.b, packet(lo.b + (into - lo.t) * rate * 0.95 - 16384 - 0.3 * rate));
       }
+    }
+    const keyframe = await readRange(url, 0, init ? (b) => mp4Keyframe(b, init, true) : (b) => tsKeyframe(b, videoPid));
+    if (!keyframe) throw new Error('no keyframe at the start of the segment');
+    if (aimed) {
       // A stream without a keyframe every 2 s: after two misses, anchor to
-      // segment starts (always keyframes) instead of paying for more misses
+      // segment starts (always keyframes) instead of paying for more misses.
+      // Counted once the segment could be read, so a network failure isn't one
       src.misses = (src.misses || 0) + 1;
       if (src.misses >= 2 && !src.gridless) {
         src.gridless = true;
         log('Preview keyframes are not every 2 s on this stream: previews snap to 10 s segments');
       }
     }
-    const keyframe = await readRange(url, 0, src.init ? (b) => mp4Keyframe(b, src.init, true) : (b) => tsKeyframe(b, src.videoPid));
-    if (!keyframe) throw new Error('no keyframe at the start of the segment');
-    return { keyframe, time: secondsOf(keyframe.ticks) };
+    // The playlist has the last word: a timestamp outside the segment would send the click elsewhere
+    const time = secondsOf(keyframe.ticks);
+    return { keyframe, time: time > anchor.start - 1 && time < segEnd + 1 ? time : anchor.start };
   }
 
   // Reads `url` from byte `from` in growing ranges until `parse` finds what
@@ -760,8 +811,16 @@
     let buf = new Uint8Array(0);
     for (const length of openEnded ? [Infinity] : PREVIEW_READ_STEPS) {
       const range = `bytes=${from + buf.length}-${openEnded ? '' : from + length - 1}`;
-      const res = await fetchWithTimeout(url, { headers: { Range: range } });
-      if (res.status === 416) break; // past the end of the segment
+      let res;
+      try {
+        res = await fetchWithTimeout(url, { headers: { Range: range } });
+      } catch (e) {
+        // Past the end of the segment: Twitch's CDN answers 416 without CORS
+        // headers, which fetch() reports like a network failure
+        if (e.name === 'TypeError' && from + buf.length > 0) break;
+        throw e;
+      }
+      if (res.status === 416) break;
       if (res.status !== 206 && !(res.status === 200 && from === 0)) throw new Error(`segment HTTP ${res.status}`);
       if (res.status === 200) buf = new Uint8Array(0); // range ignored: this is the whole segment
       const size = (res.status === 206 ? from + buf.length : 0) + Number(res.headers.get('content-length'));
@@ -783,7 +842,7 @@
         }
         if (done) break;
       }
-      if (res.status === 200) break;
+      if (res.status === 200 || buf.length < length) break; // that was the end of the segment
     }
     return null;
   }
@@ -1334,29 +1393,51 @@
       const video = ensureVodVideo();
       if (!video) return;
 
-      const hls = new Hls({ maxBufferLength: 30, maxMaxBufferLength: 120, startPosition: -1 });
-      state.hlsInstance = hls;
-
+      const hls = createHls();
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
         if (state.hlsInstance !== hls) return;
         state.hlsReady = true;
         log('VOD pre-loaded, ready for instant rewind');
       });
-      watchHlsErrors(hls);
-
       hls.loadSource(url);
       hls.attachMedia(video);
-
-      // Pause immediately — we just want the manifest, not buffering
-      video.addEventListener('loadedmetadata', () => {
-        if (!state.isRewinding) video.pause();
-      }, { once: true });
     } catch (e) {
       log('Pre-load failed:', e);
     } finally {
       // cleanup() already reset the flag if the channel changed meanwhile
       if (epoch === navEpoch) state.preloading = false;
     }
+  }
+
+  // The VOD's hls.js instance. Without autoStartLoad it only reads the master
+  // playlist: pausing the video wouldn't stop it from buffering, and most
+  // channels opened are never rewound. seekVod() starts the download
+  function createHls() {
+    const hls = new Hls({ maxBufferLength: 30, maxMaxBufferLength: 120, autoStartLoad: false });
+    state.hlsInstance = hls;
+    hls.on(Hls.Events.LEVEL_UPDATED, (_e, { details }) => {
+      if (state.hlsInstance !== hls) return;
+      noteVodEnd(details.edge);
+      // The first seek was made without knowing where the recording ends
+      const video = state.vodVideo;
+      if (video?.readyState === 0 && video.currentTime > details.edge) seekVod(Math.max(0, elapsed() - MIN_REWIND_SEC));
+    });
+    watchHlsErrors(hls);
+    return hls;
+  }
+
+  // Moves the VOD to `sec`, once its manifest is loaded (hlsReady)
+  function seekVod(sec) {
+    const { hlsInstance: hls, vodVideo: video } = state;
+    if (video.readyState === 0) { // nothing downloaded yet: start there
+      // At the live player's quality, which suits the viewer's connection;
+      // hls.js adapts from there
+      const height = twitchVideo()?.videoHeight || 0;
+      const level = hls.levels.findLastIndex((l) => l.height <= height);
+      if (level !== -1) hls.startLevel = level;
+      hls.startLoad(sec);
+    }
+    video.currentTime = sec;
   }
 
   // ─── Rewind (VOD playback) ─────────────────────────────────────────────────
@@ -1370,7 +1451,7 @@
 
     // Already rewinding — just seek, or queue it while the manifest loads
     if (state.isRewinding && state.vodVideo) {
-      if (state.hlsReady) { state.vodVideo.currentTime = seekTo; return; }
+      if (state.hlsReady) { seekVod(seekTo); return; }
       if (state.hlsInstance) { state.pendingSeek = seekTo; return; }
     }
 
@@ -1386,8 +1467,9 @@
     // If pre-loaded, instant rewind
     if (state.hlsReady && state.hlsInstance && state.vodVideo) {
       if (!state.vodVideo.isConnected && !reattachVodVideo()) return;
+      state.pendingSeek = null; // left over from a load that failed
       syncVodVolume();
-      state.vodVideo.currentTime = seekTo;
+      seekVod(seekTo);
       showVodVideo();
       state.vodVideo.play().catch(() => {});
       state.isRewinding = true;
@@ -1424,9 +1506,7 @@
       // A seek made while the URL was resolving wins over the original target
       const start = state.pendingSeek ?? seekTo;
       state.pendingSeek = null;
-      const hls = new Hls({ maxBufferLength: 30, maxMaxBufferLength: 120, startPosition: start });
-      state.hlsInstance = hls;
-
+      const hls = createHls();
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
         if (state.hlsInstance !== hls) return;
         state.hlsReady = true;
@@ -1434,17 +1514,14 @@
         if (!state.isRewinding) {
           // User returned to live while the load was in flight —
           // don't start hidden VOD playback on top of the live stream
-          video.pause();
           return;
         }
         syncVodVolume();
-        if (state.pendingSeek != null) video.currentTime = state.pendingSeek;
+        seekVod(state.pendingSeek ?? start);
         state.pendingSeek = null;
         video.play().catch(() => {});
         updatePlayPauseIcon();
       });
-      watchHlsErrors(hls);
-
       hls.loadSource(url);
       hls.attachMedia(video);
 
@@ -1545,11 +1622,18 @@
   let mutedVideoRef = null;
   let videoObserver = null;
 
+  // Inaudible (-120 dB) rather than 0: Twitch turning its volume down to 0
+  // would otherwise change nothing here, and fire no volumechange
+  const SILENT = 1e-6;
+
   function onNativeVolumeChange() {
     if (!state.isRewinding) return;
-    if (this.volume > 0) {
-      this._trSavedVolume = this.volume; // remember last non-zero for restore
-      this.volume = 0;
+    if (Math.abs(this.volume - SILENT) > SILENT / 2) { // not our own change below
+      // Twitch changed its volume (slider, shortcut, scroll): the VOD follows,
+      // and going back to live restores it
+      this._trSavedVolume = this.volume;
+      if (state.vodVideo) state.vodVideo.volume = this.volume;
+      this.volume = SILENT;
     }
     // Mirror mute toggles (button or M key) onto the VOD video
     if (state.vodVideo) state.vodVideo.muted = this.muted;
@@ -1559,7 +1643,7 @@
     if (mutedVideoRef === vid) return;
     detachMuteListener();
     vid._trSavedVolume = vid.volume;
-    vid.volume = 0;
+    vid.volume = SILENT;
     vid.addEventListener('volumechange', onNativeVolumeChange);
     mutedVideoRef = vid;
   }
@@ -2324,6 +2408,7 @@
           log('VOD found:', vod.id);
           if (state.isRewinding || state.loadingRewind) goLive();
           state.vodUrl = null;
+          state.vodGap = 0;
           state.hlsReady = false;
           if (state.hlsInstance) { state.hlsInstance.destroy(); state.hlsInstance = null; }
           resetPreview();
@@ -2386,6 +2471,7 @@
     state.channel = null;
     state.vodId = null;
     state.vodCreatedAt = null;
+    state.vodGap = 0;
     state.vodUrl = null;
   }
 
@@ -2437,10 +2523,11 @@
     if (e.key === ' ' || (e.key || '').toLowerCase() === 'k') {
       vod.paused ? vod.play().catch(() => {}) : vod.pause();
     } else if (e.key === 'ArrowLeft') {
-      vod.currentTime = Math.max(0, vod.currentTime - SEEK_STEP);
+      if (state.hlsReady) seekVod(Math.max(0, vod.currentTime - SEEK_STEP));
     } else if (e.key === 'ArrowRight') {
-      const max = Math.max(0, elapsed() - MIN_REWIND_SEC);
-      vod.currentTime = Math.min(max, vod.currentTime + SEEK_STEP);
+      // Faster playback can get closer to live than seeks do: never jump back
+      const to = Math.min(elapsed() - MIN_REWIND_SEC, vod.currentTime + SEEK_STEP);
+      if (state.hlsReady && to > vod.currentTime) seekVod(to);
     } else if (e.key === '>' || e.key === '.') {
       // Speed up
       const next = SPEED_STEPS.find((s) => s > vod.playbackRate);
